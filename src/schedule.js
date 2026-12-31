@@ -162,8 +162,6 @@ function kyivLocalDateTimeToTimestamp(dateIso, clockValue) {
     minute
   );
 
-  // Визначаємо фактичний UTC offset для Europe/Kyiv.
-  // Це враховує перехід між літнім і зимовим часом.
   let timestamp = targetUtcLike;
 
   for (let attempt = 0; attempt < 4; attempt++) {
@@ -233,7 +231,6 @@ function getSwitchingEvents(schedules, dateKey, now = new Date()) {
         const previousEnd = parseScheduleClock(previous.end);
         const currentBegin = parseScheduleClock(current.begin);
 
-        // Періоди мають бути суміжними, щоб визначати перемикання.
         if (
           previousEnd === null ||
           currentBegin === null ||
@@ -254,10 +251,10 @@ function getSwitchingEvents(schedules, dateKey, now = new Date()) {
         const time =
           currentBegin === 1440
             ? "00:00"
-            : `${String(Math.floor(currentBegin / 60)).padStart( 2, "0" )}:${String(currentBegin % 60).padStart(2, "0")}`;
+            : `${String(Math.floor(currentBegin / 60)).padStart(2, "0")}:${String(currentBegin % 60).padStart(2, "0")}`;
 
         groupEvents.push({
-          id: `${scheduleDate}|${group}|${time}|${ current.power ? "ON" : "OFF" }`,
+          id: `${scheduleDate}|${group}|${time}|${current.power ? "ON" : "OFF"}`,
           group,
           time,
           power: current.power,
@@ -273,7 +270,6 @@ function getSwitchingEvents(schedules, dateKey, now = new Date()) {
 
 function compareGroupNumbers(groupA, groupB) {
   const partsA = groupA.replace(/^GPV/i, "").split(".").map(Number);
-
   const partsB = groupB.replace(/^GPV/i, "").split(".").map(Number);
 
   const length = Math.max(partsA.length, partsB.length);
@@ -324,7 +320,6 @@ async function processSwitchingAlerts(schedules, dateKey, now = new Date()) {
   const nowMs = now.getTime();
 
   const warningWindowMs = SWITCHING_WARNING_MINUTES * 60_000;
-
   const correctionWindowMs = SWITCHING_CORRECTION_WINDOW_MINUTES * 60_000;
 
   const nextByGroup = {};
@@ -356,10 +351,6 @@ async function processSwitchingAlerts(schedules, dateKey, now = new Date()) {
     }
   }
 
-  // Не надсилаємо окреме повідомлення про зміну графіка.
-  // Повертаємо прапорець, щоб попередження додалося першим рядком
-  // до основного повідомлення з оновленим графіком.
-
   const sentWarnings = new Set(state.sentWarnings || []);
 
   const dueEvents = events.filter((event) => {
@@ -372,7 +363,6 @@ async function processSwitchingAlerts(schedules, dateKey, now = new Date()) {
     );
   });
 
-  // Групуємо події за точним часом перемикання.
   const eventsByTime = new Map();
 
   for (const event of dueEvents) {
@@ -431,7 +421,6 @@ function loadTomorrowMessage() {
     return JSON.parse(fs.readFileSync(TOMORROW_STATE_FILE, "utf8"));
   } catch (error) {
     console.error(`❌ Failed to read tomorrow state: ${error.message}`);
-
     return null;
   }
 }
@@ -444,8 +433,6 @@ function saveTomorrowMessage(message) {
   fs.writeFileSync(TOMORROW_STATE_FILE, JSON.stringify(message, null, 2));
 }
 
-// Читаємо тільки блок поточного повідомлення над формою пошуку адреси.
-// Не скануємо всю сторінку, щоб не сплутати актуальний статус із FAQ.
 function extractCurrentNotice(pageText) {
   const text = String(pageText ?? "").replace(/\u00a0/g, " ");
   const startMatch = /Шановні клієнти!\s*/iu.exec(text);
@@ -488,8 +475,6 @@ function detectOutageMode(noticeText) {
       text
     );
 
-  // Згадка "уникнути екстрених відключень" не означає,
-  // що екстрені відключення вже введено.
   if (
     emergencyExplicitlyIntroduced ||
     (mentionsEmergency && schedulesInactive)
@@ -536,70 +521,260 @@ function addOutageBanner(text, mode) {
   return banner ? `${banner}\n\n${text}` : text;
 }
 
+// ------------------------------------------------------------------
+// DTEK PAGE DIAGNOSTICS
+// ------------------------------------------------------------------
+
+function detectProtectionPage(html, pageText) {
+  const combined = `${html}\n${pageText}`.toLowerCase();
+
+  const indicators = [
+    "incapsula",
+    "imperva",
+    "incap_ses",
+    "visid_incap",
+    "request unsuccessful",
+    "access denied",
+    "forbidden",
+    "security check",
+    "captcha",
+    "bot detection",
+    "automated requests",
+    "cloudflare",
+    "attention required",
+    "checking your browser",
+  ];
+
+  return indicators.filter((indicator) =>
+    combined.includes(indicator)
+  );
+}
+
+function getResponseDiagnostics(response) {
+  if (!response) {
+    return {
+      received: false,
+      status: null,
+      statusText: null,
+      url: null,
+      headers: {},
+    };
+  }
+
+  const headers = response.headers();
+
+  const importantHeaders = [
+    "content-type",
+    "content-length",
+    "server",
+    "location",
+    "retry-after",
+    "x-cache",
+    "cf-ray",
+    "x-cdn",
+    "x-iinfo",
+    "set-cookie",
+  ];
+
+  const selectedHeaders = {};
+
+  for (const name of importantHeaders) {
+    if (headers[name]) {
+      // Не виводимо cookies, щоб не розкривати сесійні дані.
+      if (name !== "set-cookie") {
+        selectedHeaders[name] = headers[name];
+      } else {
+        selectedHeaders[name] = "[present]";
+      }
+    }
+  }
+
+  return {
+    received: true,
+    status: response.status(),
+    statusText: response.statusText(),
+    url: response.url(),
+    headers: selectedHeaders,
+  };
+}
+
 async function getShutdownsData() {
   console.log("🌀 Getting shutdowns data...");
 
   let browser;
 
   try {
-    browser = await chromium.launch({ headless: true });
-
-    const browserPage = await browser.newPage({
-      locale: "uk-UA",
-      timezoneId: "Europe/Kyiv",
+    browser = await chromium.launch({
+      headless: true,
     });
 
-    await browserPage.goto(SHUTDOWNS_PAGE, {
-      // Не чекаємо повного load: сторонні скрипти ДТЕК можуть затримувати
-      // цю подію. Після DOMContentLoaded окремо чекаємо на дані графіків.
+    const chromiumVersion = browser.version();
+
+    const chromiumMajor = chromiumVersion.split(".")[0];
+
+    const userAgent =
+      `Mozilla/5.0 (X11; Linux x86_64) ` +
+      `AppleWebKit/537.36 (KHTML, like Gecko) ` +
+      `Chrome/${chromiumMajor}.0.0.0 Safari/537.36`;
+
+    console.log("[DTEK BROWSER]", {
+      chromiumVersion,
+      userAgent,
+    });
+
+    const context = await browser.newContext({
+      locale: "uk-UA",
+      timezoneId: "Europe/Kyiv",
+      userAgent,
+      viewport: {
+        width: 1366,
+        height: 768,
+      },
+      screen: {
+        width: 1366,
+        height: 768,
+      },
+      deviceScaleFactor: 1,
+      isMobile: false,
+      hasTouch: false,
+      extraHTTPHeaders: {
+        "Accept":
+          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Upgrade-Insecure-Requests": "1",
+      },
+    });
+
+    // Збираємо помилки браузера та мережевих запитів.
+    const networkErrors = [];
+    const pageErrors = [];
+
+    const browserPage = await context.newPage();
+
+    browserPage.on("requestfailed", (request) => {
+      networkErrors.push({
+        url: request.url(),
+        method: request.method(),
+        error: request.failure()?.errorText ?? "unknown",
+      });
+    });
+
+    browserPage.on("pageerror", (error) => {
+      pageErrors.push(error.message);
+    });
+
+    browserPage.on("console", (message) => {
+      if (message.type() === "error") {
+        pageErrors.push(message.text().slice(0, 500));
+      }
+    });
+
+    // Не дозволяємо простому перевірочному скрипту бачити webdriver.
+    // Це не вимикає інші механізми захисту сайту.
+    await browserPage.addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", {
+        get: () => undefined,
+      });
+    });
+
+    console.log("[DTEK NAVIGATION] Opening:", SHUTDOWNS_PAGE);
+
+    const navigationResponse = await browserPage.goto(SHUTDOWNS_PAGE, {
       waitUntil: "domcontentloaded",
       timeout: 45000,
     });
 
-// Чекаємо саме на появу JSON із графіками ДТЕК.
-// Форма перевірки адреси не є ознакою готовності даних.
-await browserPage
-  .waitForFunction(
-    () => {
-      const html = document.documentElement?.innerHTML ?? ""
-      return /\bfact\s*=\s*\{/.test(html)
-    },
-    { timeout: 30000, polling: 500 }
-  )
-  .catch(() => {
-    // Нижче перевіримо, що саме повернув сайт.
-  })
+    const responseDiagnostics =
+      getResponseDiagnostics(navigationResponse);
 
-    const pageText = await browserPage.locator("body").innerText();
+    console.log(
+      "[DTEK HTTP RESPONSE]",
+      JSON.stringify(responseDiagnostics)
+    );
+
+    // Чекаємо саме на появу JSON із графіками ДТЕК.
+    // Форма перевірки адреси не є ознакою готовності даних.
+    const scheduleDataAppeared = await browserPage
+      .waitForFunction(
+        () => {
+          const html = document.documentElement?.innerHTML ?? "";
+          return /\bfact\s*=\s*\{/.test(html);
+        },
+        { timeout: 30000, polling: 500 }
+      )
+      .then(() => true)
+      .catch(() => false);
+
+    console.log(
+      "[DTEK DATA WAIT]",
+      scheduleDataAppeared
+        ? "Schedule data detected."
+        : "Schedule data did not appear within 30 seconds."
+    );
+
+    const pageText = await browserPage
+      .locator("body")
+      .innerText()
+      .catch(() => "");
+
+    const html = await browserPage.content().catch(() => "");
+
     const noticeText = extractCurrentNotice(pageText);
     const outageStatus = detectOutageMode(noticeText);
 
-    console.log(`[OUTAGE STATUS] ${outageStatus.mode}: ${outageStatus.reason}`);
+    console.log(
+      `[OUTAGE STATUS] ${outageStatus.mode}: ${outageStatus.reason}`
+    );
 
     console.log(
       "[OUTAGE NOTICE]",
       noticeText ? JSON.stringify(noticeText) : "(current notice not found)"
     );
 
-    const html = await browserPage.content();
     const match = html.match(SHUTDOWNS_DATA_MATCHER);
+
+    const protectionIndicators = detectProtectionPage(html, pageText);
 
     const isIncapsulaWaitingRoom =
       /кімната очікування|велике навантаження на сайт|дочекайтесь[^.!?]*автоматичного завантаження/i.test(
         pageText
+      ) ||
+      protectionIndicators.some((item) =>
+        [
+          "incapsula",
+          "imperva",
+          "incap_ses",
+          "visid_incap",
+          "request unsuccessful",
+        ].includes(item)
       );
 
     if (!match) {
+      console.error("[DTEK PAGE DIAGNOSTIC]");
+
       console.error(
-        "[DTEK PAGE DIAGNOSTIC]",
-        JSON.stringify({
-          url: browserPage.url(),
-          title: await browserPage.title().catch(() => ""),
-          isIncapsulaWaitingRoom,
-          htmlLength: html.length,
-          hasFactWord: /\bfact\b/i.test(html),
-          bodyPreview: pageText.slice(0, 700),
-        })
+        JSON.stringify(
+          {
+            response: responseDiagnostics,
+            url: browserPage.url(),
+            title: await browserPage.title().catch(() => ""),
+            chromiumVersion,
+            isIncapsulaWaitingRoom,
+            protectionIndicators,
+            htmlLength: html.length,
+            bodyLength: pageText.length,
+            hasFactWord: /\bfact\b/i.test(html),
+            hasScheduleData: scheduleDataAppeared,
+            bodyPreview: pageText.slice(0, 1000),
+            htmlPreview: html.slice(0, 4000),
+            networkErrors: networkErrors.slice(0, 20),
+            pageErrors: pageErrors.slice(0, 20),
+          },
+          null,
+          2
+        )
       );
     }
 
@@ -608,7 +783,7 @@ await browserPage
     if (!match) {
       if (isIncapsulaWaitingRoom) {
         throw new Error(
-          "DTEK returned the Incapsula waiting room instead of the shutdowns page"
+          "DTEK returned a protection page instead of the shutdowns page. Check DTEK PAGE DIAGNOSTIC."
         );
       }
 
@@ -629,12 +804,13 @@ await browserPage
         };
       }
 
-      throw new Error("Shutdowns data not found in page HTML");
+      throw new Error(
+        `Shutdowns data not found. HTTP ${responseDiagnostics.status ?? "unknown"}, HTML length ${html.length}.`
+      );
     }
 
     const result = JSON.parse(match[1]);
 
-    // Діагностика сирих даних черг.
     const todayGroupData = result.data?.[result.today] ?? {};
 
     for (const group of TARGET_GROUPS) {
@@ -662,7 +838,9 @@ await browserPage
   if (getShutdownsDataRetries < RETRIES_MAX_COUNT) {
     getShutdownsDataRetries++;
 
-    console.log("🌀 Try getting shutdowns data again...");
+    console.log(
+      `🌀 Try getting shutdowns data again (${getShutdownsDataRetries}/${RETRIES_MAX_COUNT})...`
+    );
 
     await new Promise((resolve) => setTimeout(resolve, RETRIES_TIMEOUT));
 
@@ -774,7 +952,7 @@ function generateMessage(schedules, update, dateLabel = "сьогодні") {
 
   const text = [
     isTomorrow
-      ? `📅 <b>⚠️ ГРАФІК ВІДКЛЮЧЕНЬ НА ЗАВТРА (${dateLabel .slice(8) .trim()})</b> 📅`
+      ? `📅 <b>⚠️ ГРАФІК ВІДКЛЮЧЕНЬ НА ЗАВТРА (${dateLabel.slice(8).trim()})</b> 📅`
       : `⚡️ <b>Графік відключень на ${dateLabel}:</b>`,
     "",
     ...sections.map(({ text }) => text),
@@ -827,7 +1005,7 @@ async function sendNotification({ text, scheduleText }) {
 
   try {
     const response = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${ isEdit ? "editMessageText" : "sendMessage" }`,
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${isEdit ? "editMessageText" : "sendMessage"}`,
       {
         method: "POST",
         headers: {
@@ -885,7 +1063,11 @@ async function sendNotification({ text, scheduleText }) {
   }
 }
 
-async function sendTomorrowNotification({ text, scheduleText, scheduleDate }) {
+async function sendTomorrowNotification({
+  text,
+  scheduleText,
+  scheduleDate,
+}) {
   if (!TELEGRAM_BOT_TOKEN) {
     throw Error("❌ Missing telegram bot token.");
   }
@@ -910,7 +1092,7 @@ async function sendTomorrowNotification({ text, scheduleText, scheduleDate }) {
 
   try {
     const response = await fetch(
-      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${ isEdit ? "editMessageText" : "sendMessage" }`,
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/${isEdit ? "editMessageText" : "sendMessage"}`,
       {
         method: "POST",
         headers: {
@@ -1037,8 +1219,6 @@ async function run() {
 
   const result = await getShutdownsData();
 
-  // Якщо статус не вдалося визначити, працюємо у звичайному режимі.
-  // Попередження показуємо лише для підтверджених аварійних/екстрених станів.
   const detectedMode = result.outageMode ?? "unknown";
   const outageMode =
     detectedMode === "emergency" || detectedMode === "accident"
@@ -1064,8 +1244,6 @@ async function run() {
       "сьогодні"
     );
 
-    // Перевіряємо зміни часу перемикання до надсилання основного повідомлення,
-    // щоб попередження було першим рядком у ньому, а не окремим повідомленням.
     const switchingScheduleChanged = await processSwitchingAlerts(
       todaySchedules,
       today
